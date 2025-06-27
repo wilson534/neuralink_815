@@ -1,0 +1,51 @@
+{
+  "report_info": {
+    "title": "NeuraLink 情感分析数据导出",
+    "generated_at": "2025-06-26T21:02:55.477941",
+    "time_range": "today",
+    "version": "1.0"
+  },
+  "statistics": {
+    "total_interactions": 15,
+    "positive_percent": 66.7,
+    "neutral_percent": 20.0,
+    "negative_percent": 13.3,
+    "emotional_stability": 85.2,
+    "risk_level": "低",
+    "trend": "上升"
+  },
+  "sample_interactions": [
+    {
+      "timestamp": "2025-06-26 14:30:00",
+      "user_input": "今天数学课学了新知识，我觉得很有趣！",
+      "emotion": "正面",
+      "confidence": 0.85
+    },
+    {
+      "timestamp": "2025-06-26 16:45:00",
+      "user_input": "和同学一起玩游戏，我们配合得很好",
+      "emotion": "正面",
+      "confidence": 0.78
+    },
+    {
+      "timestamp": "2025-06-26 19:20:00",
+      "user_input": "作业有点难，但是我努力完成了",
+      "emotion": "中性",
+      "confidence": 0.65
+    }
+  ],
+  "ai_insights": [
+    {
+      "type": "positive",
+      "title": "情绪稳定性良好",
+      "content": "分析显示整体情绪状态稳定，积极情感占主导地位",
+      "confidence": 0.92
+    },
+    {
+      "type": "recommendation",
+      "title": "保持现有模式",
+      "content": "建议继续当前的积极互动模式，有助于维持良好的心理状态",
+      "confidence": 0.88
+    }
+  ]
+}
