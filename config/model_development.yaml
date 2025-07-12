@@ -1,0 +1,10 @@
+device_priority:
+- NPU
+- GPU
+- CPU
+enable_dynamic_batching: true
+inference_timeout: 10.0
+max_batch_size: 8
+name: whisper-base
+path: models/whisper-base.onnx
+precision: FP16

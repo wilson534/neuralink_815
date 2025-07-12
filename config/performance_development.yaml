@@ -1,0 +1,7 @@
+async_processing: true
+cache_ttl: 3600
+enable_caching: true
+max_concurrent_requests: 100
+memory_pool_size: 1024
+request_timeout: 30.0
+worker_threads: 4

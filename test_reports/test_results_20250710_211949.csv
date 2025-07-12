@@ -1,0 +1,4 @@
+测试名称,状态,执行时间(ms),错误信息
+test_emotion_analysis,ERROR,1861.37,module 'db_logger' has no attribute 'DatabaseLogger'
+test_system_metrics,ERROR,1826.00,module 'db_logger' has no attribute 'DatabaseLogger'
+test_full_pipeline,PASS,0.00,

@@ -1,0 +1,7 @@
+chart_animation: true
+enable_dark_mode: true
+enable_virtualization: true
+max_data_points: 1000
+real_time_updates: true
+theme: apple_modern
+update_interval: 2.0

@@ -1,0 +1,7 @@
+backup_count: 5
+enable_structured_logging: true
+file_path: logs/neuralink.log
+format: '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+include_performance_metrics: true
+level: INFO
+max_file_size: 10

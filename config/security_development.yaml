@@ -1,0 +1,7 @@
+allowed_origins:
+- '*'
+api_key_required: false
+encryption_enabled: true
+log_sensitive_data: false
+rate_limit_requests: 1000
+session_timeout: 7200

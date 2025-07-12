@@ -82,3 +82,14 @@ Thumbs.db
 .env
 config.json
 api_keys.json 
+# NeuraLink Intel AI - 临时文件
+*.tmp
+*.temp
+*_backup.py
+*_fix.py
+input.wav
+output.wav
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

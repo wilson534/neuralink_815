@@ -1,0 +1,6 @@
+backup_enabled: true
+backup_interval: 3600
+connection_timeout: 10.0
+enable_wal_mode: true
+max_connections: 20
+path: data/neuralink.db
