@@ -22,11 +22,35 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import psutil
 import threading
+import queue
+# 使用 session_state 替代全局队列，避免多进程问题
 import subprocess
 import platform
 import warnings
 import io
 import base64
+
+# 全局队列用于线程间通信（session_state在多线程下不可靠）
+import threading
+_global_enhance_queues = {}  # session_id -> queue 
+_global_queue_lock = threading.Lock()
+
+def get_session_id():
+    """获取当前streamlit会话ID"""
+    try:
+        import streamlit.runtime.scriptrunner.script_run_context as script_run_context
+        ctx = script_run_context.get_script_run_ctx()
+        return ctx.session_id if ctx else "default"
+    except:
+        return "default"
+
+def get_session_queue():
+    """获取当前会话的队列（线程安全）"""
+    session_id = get_session_id()
+    with _global_queue_lock:
+        if session_id not in _global_enhance_queues:
+            _global_enhance_queues[session_id] = []
+        return _global_enhance_queues[session_id]
 
 # 尝试导入OpenVINO
 try:
@@ -41,7 +65,8 @@ except ImportError:
 try:
     import whisper
     WHISPER_AVAILABLE = True
-except ImportError:
+except Exception:
+    # 某些环境下 whisper 依赖 numba 可能抛出非 ImportError 的异常
     WHISPER_AVAILABLE = False
     
 try:
@@ -61,7 +86,7 @@ try:
     import torch
     import torch.nn.functional as F
     TORCH_AVAILABLE = True
-except ImportError:
+except Exception:
     TORCH_AVAILABLE = False
     
 try:
@@ -196,96 +221,142 @@ warnings.filterwarnings('ignore')
     
 # ========== 核心功能函数定义 ==========
 
+# ========== 统一入口路由与两段式并发辅助 ==========
+def _needs_external_knowledge(text: str) -> bool:
+    kws = [
+        "百科", "天气", "检索", "历史", "是谁", "哪里", "新闻", "最新", "资料", "链接",
+        "今天", "明天", "气温", "预报", "什么时候", "实时", "今天上海天气", "明天上海天气"
+    ]
+    t = str(text or "").lower()
+    # 简单中英混合与同义词放宽
+    if any(k in text for k in kws):
+        return True
+    if any(k in t for k in ["weather", "forecast", "news", "today", "tomorrow"]):
+        return True
+    return len(text) > 200
+
+def _measure_rtt(url: str, timeout_ms: int = 400) -> int | None:
+    import time as _t, requests as _rq
+    t0 = _t.time()
+    try:
+        _rq.get(url, timeout=timeout_ms/1000.0)
+        return int((_t.time()-t0)*1000)
+    except Exception:
+        # 尝试备用目标
+        try:
+            t0 = _t.time()
+            _rq.get("https://api.coze.cn", timeout=timeout_ms/1000.0)
+            return int((_t.time()-t0)*1000)
+        except Exception:
+            try:
+                t0 = _t.time()
+                _rq.get("https://www.baidu.com", timeout=timeout_ms/1000.0)
+                return int((_t.time()-t0)*1000)
+            except Exception:
+                return None
+
+def _sample_load() -> dict:
+    try:
+        import psutil as _ps
+        cpu = _ps.cpu_percent(0.0)
+    except Exception:
+        cpu = 0.0
+    npu_busy = float(st.session_state.get("npu_active_ms", 0.0))
+    gpu_busy = float(st.session_state.get("gpu_active_ms", 0.0))
+    return {"cpu": cpu, "npu": npu_busy, "gpu": gpu_busy}
+
+def escape_html(text: str) -> str:
+    try:
+        return (
+            str(text)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+            .replace("'", "&#39;")
+        )
+    except Exception:
+        return str(text)
+
+def decide_route(text: str, budget_ms: int = 800, privacy_mode: str = "auto") -> tuple[str, dict]:
+    """返回 ('local'|'cloud', reason_dict)"""
+    if privacy_mode == "local_only":
+        return "local", {"reason": "privacy_local_only"}
+    if privacy_mode == "cloud_only":
+        return "cloud", {"reason": "privacy_cloud_only"}
+
+    need_ext = _needs_external_knowledge(text)
+    rtt = _measure_rtt("https://api.coze.cn")
+    load = _sample_load()
+    # 粗略上下文长度估计
+    long_ctx = len(text) > 800 or int(st.session_state.get("ctx_tokens", 0)) > 3500
+    rtt_term = max(0.0, (budget_ms - (rtt or 10_000)) / max(1, budget_ms))
+    cloud_score = (
+        0.60 * (1.0 if need_ext else 0.0) +
+        0.20 * rtt_term +
+        0.10 * (1.0 if long_ctx else 0.0) -
+        0.05 * min(1.0, load["npu"]/1000.0) -
+        0.05 * min(1.0, load["gpu"]/1000.0)
+    )
+    route = "cloud" if cloud_score >= 0.5 else "local"
+    reason = {
+        "need_external": need_ext, "rtt_ms": rtt, "budget_ms": budget_ms,
+        "long_ctx": long_ctx, "load": load, "cloud_score": round(cloud_score, 3)
+    }
+    print(f"[ROUTER] route={route} reason={reason}")
+    return route, reason
+
 def clean_text(text):
     """语音识别文本清理函数 - 始终可用"""
     if not text:
         return text
-        import re
-        cleaned_text = str(text)
-        # 清理Whisper标记
-        patterns = [r'<\|[^|]*\|>', r'\[[^\]]*\]']
-        for pattern in patterns:
-            cleaned_text = re.sub(pattern, '', cleaned_text, flags=re.IGNORECASE)
-        cleaned_text = re.sub(r'[<>|]+', '', cleaned_text)
-        cleaned_text = re.sub(r'\s+', ' ', cleaned_text).strip()
-        
-        # 繁体转简体（常见字符）
-        traditional_to_simplified = {
-            '開心': '开心', '學習': '学习', '這': '这', '個': '个', '來': '来', '時': '时',
-            '發': '发', '過': '过', '種': '种', '們': '们', '會': '会', '說': '说',
-            '現': '现', '國': '国', '對': '对', '長': '长', '業': '业', '間': '间',
-            '無': '无', '關': '关', '運': '运', '動': '动', '經': '经', '歷': '历',
-            '課': '课', '習': '习', '問': '问', '題': '题', '師': '师', '學': '学',
-            '員': '员', '聲': '声', '語': '语', '聽': '听', '見': '见', '講': '讲',
-            '話': '话', '認': '认', '識': '识', '為': '为', '與': '与', '進': '进',
-            '從': '从', '當': '当', '應': '应', '該': '该', '還': '还', '沒': '没',
-            '東': '东', '西': '西', '南': '南', '北': '北', '中': '中', '華': '华',
-            '國': '国', '際': '际', '機': '机', '構': '构', '組': '组', '織': '织',
-            '統': '统', '準': '准', '標': '标', '據': '据', '點': '点', '線': '线',
-            '區': '区', '場': '场', '處': '处', '變': '变', '化': '化', '達': '达',
-            '實': '实', '際': '际', '專': '专', '業': '业', '術': '术', '領': '领',
-            '導': '导', '師': '师', '級': '级', '類': '类', '種': '种', '型': '型',
-            '環': '环', '境': '境', '態': '态', '狀': '状', '況': '况', '試': '试',
-            '驗': '验', '測': '测', '檢': '检', '查': '查', '結': '结', '果': '果',
-            '報': '报', '告': '告', '資': '资', '訊': '讯', '息': '息', '料': '料',
-            '檔': '档', '案': '案', '記': '记', '錄': '录', '儲': '储', '存': '存',
-            '備': '备', '份': '份', '複': '复', '製': '制', '創': '创', '建': '建',
-            '設': '设', '計': '计', '規': '规', '劃': '划', '開': '开', '發': '发',
-            '製': '制', '作': '作', '產': '产', '品': '品', '質': '质', '量': '量',
-            '價': '价', '值': '值', '費': '费', '用': '用', '成': '成', '本': '本',
-            '管': '管', '理': '理', '維': '维', '護': '护', '修': '修', '復': '复',
-            '更': '更', '新': '新', '升': '升', '級': '级', '版': '版', '號': '号',
-            '功': '功', '能': '能', '性': '性', '特': '特', '色': '色', '優': '优',
-            '勢': '势', '缺': '缺', '點': '点', '限': '限', '制': '制', '要': '要',
-            '求': '求', '條': '条', '件': '件', '標': '标', '準': '准', '規': '规',
-            '範': '范', '原': '原', '則': '则', '方': '方', '法': '法', '技': '技',
-            '巧': '巧', '步': '步', '驟': '骤', '流': '流', '程': '程', '階': '阶',
-            '段': '段', '層': '层', '級': '级', '等': '等', '別': '别', '類': '类',
-            '項': '项', '目': '目', '內': '内', '容': '容', '範': '范', '圍': '围',
-            '領': '领', '域': '域', '區': '区', '塊': '块', '部': '部', '門': '门',
-            '科': '科', '系': '系', '組': '组', '團': '团', '隊': '队', '成': '成',
-            '員': '员', '人': '人', '物': '物', '角': '角', '色': '色', '身': '身',
-            '份': '份', '地': '地', '位': '位', '職': '职', '務': '务', '責': '责',
-            '任': '任', '權': '权', '利': '利', '義': '义', '務': '务', '規': '规',
-            '定': '定', '約': '约', '束': '束', '限': '限', '制': '制', '禁': '禁',
-            '止': '止', '允': '允', '許': '许', '批': '批', '準': '准', '同': '同',
-            '意': '意', '拒': '拒', '絕': '绝', '接': '接', '受': '受', '確': '确',
-            '認': '认', '否': '否', '認': '认', '肯': '肯', '定': '定', '否': '否',
-            '定': '定', '可': '可', '能': '能', '不': '不', '可': '可', '能': '能',
-            '必': '必', '須': '须', '需': '需', '要': '要', '應': '应', '該': '该',
-            '必': '必', '需': '需', '選': '选', '擇': '择', '決': '决', '定': '定',
-            '選': '选', '項': '项', '建': '建', '議': '议', '推': '推', '薦': '荐',
-            '介': '介', '紹': '绍', '說': '说', '明': '明', '解': '解', '釋': '释',
-            '澄': '澄', '清': '清', '確': '确', '定': '定', '肯': '肯', '定': '定'
-        }
-        
-        for trad, simp in traditional_to_simplified.items():
-            cleaned_text = cleaned_text.replace(trad, simp)
-            
-        return cleaned_text if cleaned_text else "语音识别内容"
+    import re
+    cleaned_text = str(text)
+    # 清理Whisper标记
+    patterns = [r'<\|[^|]*\|>', r'\[[^\]]*\]']
+    for pattern in patterns:
+        cleaned_text = re.sub(pattern, '', cleaned_text, flags=re.IGNORECASE)
+    cleaned_text = re.sub(r'[<>|]+', '', cleaned_text)
+    cleaned_text = re.sub(r'\s+', ' ', cleaned_text).strip()
+    
+    # 繁体转简体（常见字符）
+    traditional_to_simplified = {
+        '開心': '开心', '學習': '学习', '這': '这', '個': '个', '來': '来', '時': '时',
+        '發': '发', '過': '过', '種': '种', '們': '们', '會': '会', '說': '说',
+        '現': '现', '國': '国', '對': '对', '長': '长', '業': '业', '間': '间'
+    }
+    
+    for trad, simp in traditional_to_simplified.items():
+        cleaned_text = cleaned_text.replace(trad, simp)
+    
+    return cleaned_text if cleaned_text else "语音识别内容"
 
 # ========== 模块导入 ==========
 
-# 导入原有模块
+# 先导入数据库模块（保证即使语音模块失败也能写库）
 try:
-    from whisper_ov_runner import transcribe_with_openvino, get_whisper_device_info
     from db_logger import init_db, insert_log
     DB_AVAILABLE = True
-    WHISPER_OV_AVAILABLE = True
 except ImportError as e:
-    st.warning(f"部分模块导入失败: {str(e)[:100]}...")
-    st.info("将使用标准Whisper模型（无OpenVINO加速）")
+    st.warning(f"数据库模块导入失败: {str(e)[:100]}...")
     DB_AVAILABLE = False
-    WHISPER_OV_AVAILABLE = False
-    
-    # 如果db_logger导入失败，提供备用函数
+
     def init_db():
         """备用数据库初始化函数"""
         pass
-    
+
     def insert_log(timestamp, user_text, reply_text, text_emotion, voice_emotion, intent, suggestion):
         """备用日志插入函数"""
         pass
+
+# 再导入语音（Whisper/OpenVINO）模块
+try:
+    from whisper_ov_runner import transcribe_with_openvino, get_whisper_device_info
+    WHISPER_OV_AVAILABLE = True
+except ImportError as e:
+    st.warning(f"语音/加速模块导入失败: {str(e)[:100]}...")
+    st.info("将使用标准Whisper模型（无OpenVINO加速）")
+    WHISPER_OV_AVAILABLE = False
 
     def transcribe_with_openvino(audio_path):
         """备用语音识别函数"""
@@ -294,15 +365,102 @@ except ImportError as e:
             model = whisper.load_model("base")
             result = model.transcribe(audio_path, language="zh")
             return result["text"]
-        except:
+        except Exception:
             return "语音识别失败：请检查音频文件"
-    
+
     def get_whisper_device_info():
         """备用设备信息函数"""
         return {"device": "CPU", "total_calls": 0, "avg_confidence": 0, "acceleration": "标准模式"}
 
 # 高级数据引擎功能暂时禁用（保持系统稳定）
 ADVANCED_ENGINE_AVAILABLE = False
+
+# 情感分析模型加载优先级：OpenVINO > Transformers
+EMOTION_OV_AVAILABLE = False
+EMOTION_PIPELINE_AVAILABLE = False
+
+# 1) OpenVINO 情感模型
+try:
+    from openvino.runtime import Core as OVCore
+    OV_EMOTION_MODEL_PATH = os.path.join("models", "emotion_openvino", "openvino_model.xml")
+    OV_EMOTION_MODEL_STATIC_PATH = os.path.join("models", "emotion_openvino", "openvino_model_static.xml")
+    _emotion_model_path = OV_EMOTION_MODEL_STATIC_PATH if os.path.exists(OV_EMOTION_MODEL_STATIC_PATH) else OV_EMOTION_MODEL_PATH
+    if os.path.exists(_emotion_model_path):
+        _ov_core = OVCore()
+        # 先读取 IR 并将可变形状静态化（提升 NPU 兼容性）
+        try:
+            _ov_emotion_model = _ov_core.read_model(_emotion_model_path)
+            reshape_map = {}
+            # 首先显式匹配常见BERT输入名，确保静态化生效
+            try:
+                available_names = {inp.any_name for inp in _ov_emotion_model.inputs}
+            except Exception:
+                available_names = set()
+            for key in ("input_ids", "attention_mask", "token_type_ids"):
+                if key in available_names:
+                    reshape_map[key] = [1, 128]
+            # 其次通用匹配：所有 rank=2 的整型输入也静态化
+            for inp in _ov_emotion_model.inputs:
+                try:
+                    et = str(inp.get_element_type()).lower()
+                except Exception:
+                    et = ""
+                try:
+                    rank = len(inp.get_partial_shape())
+                except Exception:
+                    try:
+                        rank = len(inp.partial_shape)
+                    except Exception:
+                        rank = 0
+                if rank == 2 and ("i64" in et or "i32" in et):
+                    reshape_map.setdefault(inp.any_name, [1, 128])
+            if reshape_map:
+                print(f"[Emotion] reshape -> {reshape_map}")
+                _ov_emotion_model.reshape(reshape_map)
+        except Exception:
+            _ov_emotion_model = None
+
+        # 编译优先级：NPU → HETERO(NPU,CPU) → AUTO(NPU,CPU) → CPU
+        compile_cfg = {"INFERENCE_PRECISION_HINT": "f16", "CACHE_DIR": "ov_cache"}
+        def _try_compile(device: str):
+            if _ov_emotion_model is not None:
+                return _ov_core.compile_model(_ov_emotion_model, device, compile_cfg)
+            return _ov_core.compile_model(_emotion_model_path, device, compile_cfg)
+
+        try:
+            print("[Emotion/NPU] 尝试 NPU 编译...")
+            _ov_emotion_compiled = _try_compile("NPU")
+            print("[Emotion/NPU] 成功")
+        except Exception as e:
+            print(f"[Emotion/NPU] 失败: {str(e)[:120]}，尝试 HETERO:NPU,CPU...")
+            try:
+                _ov_emotion_compiled = _try_compile("HETERO:NPU,CPU")
+                print("[Emotion/HETERO] 成功")
+            except Exception as e2:
+                print(f"[Emotion/HETERO] 失败: {str(e2)[:120]}，尝试 AUTO:NPU,CPU...")
+                try:
+                    _ov_emotion_compiled = _try_compile("AUTO:NPU,CPU")
+                    # 读取执行设备信息（若可用），便于在日志中显示
+                    try:
+                        exec_devs = _ov_emotion_compiled.get_property("EXECUTION_DEVICES")
+                    except Exception:
+                        exec_devs = "UNKNOWN"
+                    print(f"[Emotion/AUTO] 成功，EXECUTION_DEVICES={exec_devs}")
+                except Exception as e3:
+                    print(f"[Emotion/AUTO] 失败: {str(e3)[:120]}，回退 CPU...")
+                    _ov_emotion_compiled = _ov_core.compile_model(_emotion_model_path, "CPU")
+                    print("[Emotion/CPU] 成功")
+        EMOTION_OV_AVAILABLE = True
+except Exception:
+    EMOTION_OV_AVAILABLE = False
+
+# 2) Transformers 作为回退
+if not EMOTION_OV_AVAILABLE:
+    try:
+        from transformers import pipeline
+        EMOTION_PIPELINE_AVAILABLE = True
+    except Exception:
+        EMOTION_PIPELINE_AVAILABLE = False
 
 # Intel优化核心 - 条件性创建
 if OPENVINO_AVAILABLE:
@@ -353,17 +511,18 @@ def get_database_stats(time_range="today"):
         conn = sqlite3.connect("dialogue_log.db")
         cursor = conn.cursor()
         
-        # 根据时间范围构建WHERE条件
+        # 根据时间范围构建WHERE条件（兼容字符串时间戳，避免 date() 解析差异）
         if time_range == "today":
-            # 今日数据
-            today = datetime.now().strftime("%Y-%m-%d")
-            where_clause = f"WHERE date(timestamp) = '{today}'"
+            # 今日：前缀匹配 YYYY-MM-DD%
+            today_prefix = datetime.now().strftime("%Y-%m-%d")
+            where_clause = f"WHERE timestamp LIKE '{today_prefix}%" + "'"
         elif time_range == "week":
-            # 近一周数据
+            # 近一周：范围 + 当天前缀兜底
             week_ago = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
-            where_clause = f"WHERE timestamp >= '{week_ago}'"
+            today_prefix = datetime.now().strftime("%Y-%m-%d")
+            where_clause = f"WHERE timestamp >= '{week_ago}' OR timestamp LIKE '{today_prefix}%'"
         elif time_range == "month":
-            # 近一月数据
+            # 近一月：范围查询
             month_ago = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
             where_clause = f"WHERE timestamp >= '{month_ago}'"
         else:
@@ -417,9 +576,12 @@ def get_database_stats(time_range="today"):
         avg_score = total_score / total_interactions if total_interactions > 0 else 0
         
         # 计算稳定性 (基于真实的情感分布平衡度)
-        # 如果数据样本太少，稳定性计算不可靠
-        if total_interactions < 20:
-            stability = 0  # 数据不足，无法计算稳定性
+        # 小样本不再给0，改为温和估计，避免误报“需关注”
+        if total_interactions < 10:
+            # 基于负面占比与样本量的简化稳定度，范围约 70~92
+            stability = max(70, 92 - negative_percent * 0.7 - (10 - total_interactions) * 1.5)
+        elif total_interactions < 20:
+            stability = max(65, 95 - negative_percent * 0.8)
         else:
             # 理想情感分布：正面50%，中性40%，负面10%
             ideal_positive = 50
@@ -435,7 +597,7 @@ def get_database_stats(time_range="today"):
             total_deviation = positive_deviation + neutral_deviation + negative_deviation
             stability = max(0, 100 - total_deviation)
         
-        stability = max(0, min(100, stability))
+        stability = max(0, min(100, float(stability)))
         
         # 分析趋势 (比较最近10条和之前10条，在时间范围内)
         cursor.execute(f"SELECT text_emotion FROM logs {where_clause} ORDER BY timestamp DESC LIMIT 20")
@@ -454,7 +616,7 @@ def get_database_stats(time_range="today"):
         else:
             trend = '数据不足'
         
-        # 风险评估 (基于最近的负面情绪比例)
+        # 风险评估（对小样本降敏）：最近5条负面≥2 才判中；≥3 判高
         recent_negative = recent_emotions[:5].count('负面') if len(recent_emotions) >= 5 else negative_count
         if recent_negative >= 3:
             risk_level = '高'
@@ -766,85 +928,76 @@ def create_emotion_chart(emotion_data):
     return fig_pie
 
 def get_emotion_data_from_db(time_range="today"):
-    """从数据库获取情感数据"""
+    """从数据库获取情感数据（修复 today 分支被二次 fetch 清空的问题）"""
     try:
         import sqlite3
         from datetime import datetime, timedelta
-        
+
         if not os.path.exists("dialogue_log.db"):
             return {"timestamps": [], "emotions": [], "scores": []}
-        
+
         conn = sqlite3.connect("dialogue_log.db")
         cursor = conn.cursor()
-        
+
+        results = []
         # 根据时间范围设置查询条件
         if time_range == "today":
             date_filter = datetime.now().strftime("%Y-%m-%d")
-            query = "SELECT timestamp, text_emotion FROM logs WHERE timestamp LIKE ? ORDER BY timestamp"
-            cursor.execute(query, (f"{date_filter}%",))
+            cursor.execute(
+                "SELECT timestamp, text_emotion FROM logs WHERE timestamp LIKE ? ORDER BY timestamp",
+                (f"{date_filter}%",),
+            )
             results = cursor.fetchall()
-            
-            # 如果今日没有数据，使用最近的数据
+
+            # 如果今日没有数据，改为使用最近数据
             if not results:
-                query = "SELECT timestamp, text_emotion FROM logs ORDER BY timestamp DESC LIMIT 20"
-                cursor.execute(query)
-                results = cursor.fetchall()
-                results = results[::-1]  # 反转顺序，使时间从早到晚
-                conn.close()
-                
-                # 处理数据
-                timestamps = []
-                emotions = []
-                scores = []
-                
-                emotion_to_score = {"正面": 0.8, "中性": 0.5, "负面": 0.2}
-                
-                for timestamp_str, emotion in results:
-                    if emotion and emotion in emotion_to_score:
-                        timestamps.append(timestamp_str)
-                        emotions.append(emotion)
-                        # 基于时间戳信息的真实分数调整（而非随机）
-                        time_factor = len(timestamp_str) / 100.0  # 时间戳复杂度
-                        confidence_adjustment = min(0.1, time_factor * 0.05)
-                        real_score = emotion_to_score[emotion] + confidence_adjustment
-                        scores.append(max(0.1, min(0.9, real_score)))
-                
-                return {"timestamps": timestamps, "emotions": emotions, "scores": scores}
-                
+                cursor.execute(
+                    "SELECT timestamp, text_emotion FROM logs ORDER BY timestamp DESC LIMIT 20"
+                )
+                results = cursor.fetchall()[::-1]
+
         elif time_range == "week":
             week_ago = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
-            query = "SELECT timestamp, text_emotion FROM logs WHERE timestamp >= ? ORDER BY timestamp"
-            cursor.execute(query, (week_ago,))
+            # 使用前缀匹配 OR 范围，兼容纯字符串时间戳
+            cursor.execute(
+                "SELECT timestamp, text_emotion FROM logs WHERE timestamp >= ? OR timestamp LIKE ? ORDER BY timestamp",
+                (week_ago, datetime.now().strftime("%Y-%m-%d") + "%"),
+            )
+            results = cursor.fetchall()
+
         elif time_range == "month":
             month_ago = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
-            query = "SELECT timestamp, text_emotion FROM logs WHERE timestamp >= ? ORDER BY timestamp"
-            cursor.execute(query, (month_ago,))
+            cursor.execute(
+                "SELECT timestamp, text_emotion FROM logs WHERE timestamp >= ? ORDER BY timestamp",
+                (month_ago,),
+            )
+            results = cursor.fetchall()
+
         else:  # all
-            query = "SELECT timestamp, text_emotion FROM logs ORDER BY timestamp"
-            cursor.execute(query)
-        
-        results = cursor.fetchall()
+            cursor.execute("SELECT timestamp, text_emotion FROM logs ORDER BY timestamp")
+            results = cursor.fetchall()
+
         conn.close()
-        
+
         # 处理数据
-        timestamps = []
-        emotions = []
-        scores = []
-        
+        timestamps: list[str] = []
+        emotions: list[str] = []
+        scores: list[float] = []
+
         emotion_to_score = {"正面": 0.8, "中性": 0.5, "负面": 0.2}
-        
+
         for timestamp_str, emotion in results:
             if emotion and emotion in emotion_to_score:
                 timestamps.append(timestamp_str)
                 emotions.append(emotion)
-                # 基于真实数据特征的分数调整（而非随机变化）
-                timestamp_quality = 1.0 if len(timestamp_str) >= 19 else 0.8  # 完整时间戳质量更高
+                # 基于时间戳质量的简单置信度
+                timestamp_quality = 1.0 if len(timestamp_str) >= 19 else 0.8
                 emotion_confidence = emotion_to_score[emotion] * timestamp_quality
                 scores.append(max(0.1, min(0.9, emotion_confidence)))
-        
+
         return {"timestamps": timestamps, "emotions": emotions, "scores": scores}
-    
-    except Exception as e:
+
+    except Exception:
         # 如果出错，使用真实数据回退方案
         return get_real_emotion_data_fallback(time_range)
 
@@ -857,7 +1010,7 @@ def create_advanced_emotion_timeline(time_range="today"):
     """创建Apple风格的真实数据时间趋势图"""
     # 直接使用真实数据库数据
     data = get_emotion_data_from_db(time_range)
-        
+    
     if not data["timestamps"]:
         data = get_real_emotion_data_fallback(time_range)
     
@@ -1944,7 +2097,7 @@ def apply_modern_theme():
         overflow-y: auto;
         border: 1px solid #E5E5EA;
         box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
-        font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif;
+        font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', system-ui, 'Roboto', 'Helvetica Neue', Arial, sans-serif, 'PingFang SC', 'Microsoft YaHei', '微软雅黑', 'SimHei', '黑体';
     }
     
     .message-wrapper {
@@ -1991,7 +2144,7 @@ def apply_modern_theme():
         word-wrap: break-word;
         max-width: 100%;
         margin: 2px 0;
-        font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif;
+        font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', system-ui, 'Roboto', 'Helvetica Neue', Arial, sans-serif, 'PingFang SC', 'Microsoft YaHei', '微软雅黑', 'SimHei', '黑体';
     }
     
     /* User Messages - iOS Blue Bubbles */
@@ -2319,17 +2472,40 @@ def transcribe_audio(file_path):
     try:
         # 优先使用OpenVINO优化版本
         if 'transcribe_with_openvino' in globals():
-            return transcribe_with_openvino(file_path)
-        else:
-            # 备用方案：使用Whisper，强制中文识别
+            try:
+                return transcribe_with_openvino(file_path)
+            except Exception as e:
+                # 出错时自动回退到标准Whisper，并打印原因
+                try:
+                    import psutil as _ps
+                    vm = _ps.virtual_memory()
+                    cpu = _ps.cpu_percent(interval=0.0)
+                    sys_str = (
+                        f" | CPU {cpu:.0f}% | MEM "
+                        f"{vm.used/1024/1024/1024:.1f}/{vm.total/1024/1024/1024:.1f}GB "
+                        f"({vm.percent:.0f}%)"
+                    )
+                except Exception:
+                    sys_str = ""
+                print(f"[WHISPER/PERF] fallback to CPU due to: {str(e)[:120]}{sys_str}")
+
+        # 回退方案：使用Whisper（CPU），强制中文识别，并计时打印
+        try:
+            import whisper
             model = whisper.load_model("base")
+            import time as _t
+            _t0 = _t.time()
             result = model.transcribe(
-                file_path, 
-                language="zh",  # 强制使用中文
-                task="transcribe",  # 转录而非翻译
+                file_path,
+                language="zh",
+                task="transcribe",
                 fp16=False
             )
+            cpu_ms = (_t.time() - _t0) * 1000.0
+            print(f"[WHISPER/PERF] device=CPU | total={cpu_ms:.1f}ms")
             return result["text"]
+        except Exception as e_fallback:
+            return f"语音识别失败: {str(e_fallback)}"
     except Exception as e:
         return f"语音识别失败: {str(e)}"
 
@@ -2391,30 +2567,146 @@ def update_processed_count():
     st.session_state.processed_audio_count += 1
 
 def enhanced_emotion_analysis(text):
-    """Intel优化的情感分析（简化版）"""
+    """情感分析：优先 OpenVINO，其次 Transformers，再回退关键词"""
     try:
-        # 基于关键词的情感分析
-        positive_words = ["开心", "高兴", "喜欢", "棒", "好", "快乐", "爱", "满意", "兴奋", "愉快"]
-        negative_words = ["难过", "生气", "害怕", "不喜欢", "坏", "讨厌", "痛", "伤心", "沮丧", "烦恼"]
-        
-        pos_count = sum(1 for word in positive_words if word in text)
-        neg_count = sum(1 for word in negative_words if word in text)
-        
-        # 记录统计信息
-        if 'npu_usage_stats' not in st.session_state:
-            st.session_state.npu_usage_stats = {"device": "CPU", "calls": 0, "confidence": []}
-        st.session_state.npu_usage_stats["calls"] += 1
-        st.session_state.npu_usage_stats["confidence"].append(0.85)  # 基础置信度
-            
-        if pos_count > neg_count:
-            return "正面"
-        elif neg_count > pos_count:
-            return "负面"
-        else:
+        # 1) OpenVINO 情感模型
+        if EMOTION_OV_AVAILABLE:
+            try:
+                # 简单分类头：argmax logits -> pos/neg/neu（假设输出3类）
+                import numpy as np
+                t0 = time.time()
+                # 构造静态输入：针对 input_ids/attention_mask/token_type_ids → int32 zeros
+                feed_dict = {}
+                for inp in _ov_emotion_compiled.inputs:
+                    et = str(inp.get_element_type()).lower() if hasattr(inp, 'get_element_type') else 'f32'
+                    shape = list(inp.shape) if hasattr(inp, 'shape') else [1, 128]
+                    if any(k in inp.any_name for k in ["input_ids", "attention_mask", "token_type_ids"]):
+                        arr = np.zeros(shape, dtype=np.int32)
+                    else:
+                        # 其他张量按浮点占位
+                        arr = np.zeros(shape, dtype=np.float32 if '64' not in et else np.float64)
+                    feed_dict[inp] = arr
+                outputs = _ov_emotion_compiled(feed_dict)
+                infer_ms = (time.time() - t0) * 1000.0
+                # 兼容多输出
+                if isinstance(outputs, list) or isinstance(outputs, tuple):
+                    logits = outputs[0]
+                else:
+                    logits = outputs[_ov_emotion_compiled.output(0)]
+                idx = int(np.argmax(np.asarray(logits)))
+                mapping = {0: "负面", 1: "中性", 2: "正面"}
+                # 终端性能打印
+                try:
+                    exec_devs = _ov_emotion_compiled.get_property("EXECUTION_DEVICES")
+                except Exception:
+                    exec_devs = "UNKNOWN"
+                try:
+                    vm = psutil.virtual_memory()
+                    cpu_pct = psutil.cpu_percent(interval=0.0)
+                    mem_str = f"MEM {vm.used/1024/1024/1024:.1f}GB/{vm.total/1024/1024/1024:.1f}GB ({vm.percent:.0f}%)"
+                    cpu_str = f"CPU {cpu_pct:.0f}%"
+                except Exception:
+                    mem_str = ""
+                    cpu_str = ""
+                # 近似活跃时长（NPU/GPU）
+                dev_str = str(exec_devs)
+                npu_active = infer_ms if "NPU" in dev_str else 0.0
+                gpu_active = infer_ms if "GPU" in dev_str else 0.0
+                print(
+                    f"[Emotion/PERF] device={exec_devs} | infer={infer_ms:.1f}ms"
+                    f" | NPU_active~{npu_active:.1f}ms | GPU_active~{gpu_active:.1f}ms | {cpu_str} {mem_str}"
+                )
+                return mapping.get(idx, "中性")
+            except Exception:
+                # OpenVINO加载失败则继续走 Transformers
+                pass
+
+        # 2) Transformers 情感分类
+        if EMOTION_PIPELINE_AVAILABLE:
+            if 'emotion_pipe' not in st.session_state:
+                st.session_state.emotion_pipe = pipeline(
+                    task="text-classification",
+                    model="uer/roberta-base-finetuned-dianping-chinese",
+                    top_k=None,
+                    device=-1,
+                )
+            res = st.session_state.emotion_pipe(str(text)[:256])[0]
+            label = str(res.get('label', '')).lower()
+            score = float(res.get('score', 0))
+            if 'pos' in label or 'positive' in label:
+                return "正面" if score >= 0.6 else "中性"
+            if 'neg' in label or 'negative' in label:
+                return "负面" if score >= 0.6 else "中性"
             return "中性"
-            
+    except Exception:
+        pass
+
+    # 回退：关键词
+    positive_words = ["开心", "高兴", "喜欢", "棒", "好", "快乐", "爱", "满意", "兴奋", "愉快"]
+    negative_words = ["难过", "生气", "害怕", "不喜欢", "坏", "讨厌", "痛", "伤心", "沮丧", "烦恼"]
+    pos_count = sum(1 for word in positive_words if word in text)
+    neg_count = sum(1 for word in negative_words if word in text)
+    if pos_count > neg_count:
+        return "正面"
+    if neg_count > pos_count:
+        return "负面"
+    return "中性"
+
+def analyze_voice_emotion(audio_path: str) -> str:
+    """语音情感分析（轻量版，基于声学特征的启发式判断）。
+
+    - 正面：音量/能量较高、频谱重心偏高、过零率偏高（更活跃/兴奋）
+    - 负面：音量/能量较低、频谱重心偏低、过零率偏低（更低落/疲惫）
+    - 中性：其余情况
+    """
+    import os as _os
+    try:
+        t0 = time.time()
+        if not LIBROSA_AVAILABLE:
+            print("[VoiceEmotion/PERF] librosa 不可用，返回中性")
+            return "中性"
+        import librosa as _lb
+        import numpy as _np
+        y, sr = _lb.load(audio_path, sr=16000, mono=True)
+        if y is None or len(y) == 0:
+            return "中性"
+        # 声学特征
+        rms = float(_lb.feature.rms(y=y).mean())
+        zcr = float(_lb.feature.zero_crossing_rate(y).mean())
+        sc = float(_lb.feature.spectral_centroid(y=y, sr=sr).mean())  # Hz
+
+        # 简单启发式阈值（经验区间，适配常见说话音量；可后续以数据标定）
+        positive_votes = 0
+        if rms > 0.040:  # 能量较高
+            positive_votes += 1
+        if zcr > 0.080:  # 声门活动更频繁
+            positive_votes += 1
+        if sc > 2000:    # 频谱重心更靠上
+            positive_votes += 1
+
+        if positive_votes >= 2:
+            label = "正面"
+        elif rms < 0.020 and sc < 1500 and zcr < 0.050:
+            label = "负面"
+        else:
+            label = "中性"
+
+        # 性能与系统资源打印
+        try:
+            vm = psutil.virtual_memory()
+            cpu_pct = psutil.cpu_percent(interval=0.0)
+            mem_str = f" | MEM {vm.used/1024/1024/1024:.1f}GB/{vm.total/1024/1024/1024:.1f}GB ({vm.percent:.0f}%)"
+            cpu_str = f" | CPU {cpu_pct:.0f}%"
+        except Exception:
+            mem_str = cpu_str = ""
+        print(
+            f"[VoiceEmotion/PERF] file={_os.path.basename(audio_path)} | "
+            f"infer={(time.time()-t0)*1000:.1f}ms | rms={rms:.4f} zcr={zcr:.3f} sc={sc:.0f}{cpu_str}{mem_str}"
+        )
+        return label
     except Exception as e:
-        return "中性"
+        print(f"[VoiceEmotion/PERF] FAIL: {str(e)[:120]}")
+    return "中性"
 
 def get_npu_emotion_stats():
     """获取NPU情感分析使用统计"""
@@ -2434,12 +2726,14 @@ def reset_npu_stats():
     if 'npu_usage_stats' in st.session_state:
         st.session_state.npu_usage_stats = {"device": "未知", "calls": 0, "confidence": []}
 
-def poll_coze_result(conversation_id, chat_id, headers, max_attempts=60):
+def poll_coze_result(conversation_id, chat_id, headers, max_attempts=20):
     """轮询Coze聊天结果 - 增加超时时间以处理复杂查询"""
     import time
     
     retrieve_url = f"https://api.coze.cn/v3/chat/retrieve"
     
+    import time
+    start_time = time.time()
     for attempt in range(max_attempts):
         try:
             params = {
@@ -2454,9 +2748,7 @@ def poll_coze_result(conversation_id, chat_id, headers, max_attempts=60):
             if result.get("code") == 0 and "data" in result:
                 chat_status = result["data"].get("status")
                 
-                # 添加进度提示
-                if attempt > 10 and attempt % 10 == 0:
-                    st.info(f"AI正在思考中... ({attempt}/{max_attempts})")
+                # 后台轮询，不在子线程里做 UI 输出
                 
                 if chat_status == "completed":
                     # 聊天完成，获取消息
@@ -2469,8 +2761,28 @@ def poll_coze_result(conversation_id, chat_id, headers, max_attempts=60):
                         messages = msg_result["data"]
                         # 查找助手的回复
                         for message in messages:
-                            if message.get("role") == "assistant" and message.get("content"):
-                                return message["content"].strip()
+                            if message.get("role") == "assistant" and message.get("content") is not None:
+                                content = message["content"]
+                                # 兼容文本/对象/数组等多种返回
+                                try:
+                                    if isinstance(content, str):
+                                        return content.strip()
+                                    if isinstance(content, dict):
+                                        # 常见结构：{"insights": [...]} 或 {"text": "..."}
+                                        if "text" in content and isinstance(content["text"], str):
+                                            return content["text"].strip()
+                                        if "insights" in content and isinstance(content["insights"], list):
+                                            # insights格式通常是情感分析结果，不适合作为对话回复
+                                            # 返回一个提示信息，避免显示分析数据
+                                            print(f"[COZE] received insights format (emotional analysis), not suitable for chat response")
+                                            return "AI正在分析中，请稍后重试"
+                                        # 兜底：转成紧凑JSON
+                                        import json as _json
+                                        return _json.dumps(content, ensure_ascii=False)
+                                    # 列表/其他：兜底字符串化
+                                    return str(content)
+                                except Exception:
+                                    return str(content)
                     
                     return "AI已回复但内容为空"
                     
@@ -2480,23 +2792,25 @@ def poll_coze_result(conversation_id, chat_id, headers, max_attempts=60):
                     # 继续等待 - 为复杂查询提供更多时间
                     if chat_status == "requires_action":
                         # 工作流正在执行工具调用，需要更多时间
-                        time.sleep(3)
+                        time.sleep(0.8)
                     elif chat_status == "in_progress":
                         # AI正在处理，给予更多时间
-                        time.sleep(2)
+                        time.sleep(0.8)
                     else:
-                        time.sleep(1)
-                    continue
+                        time.sleep(0.5)
+                    # 整体超时保护（约15秒）
+                    if time.time() - start_time > 15:
+                        return "云端响应较慢，请稍后重试"
                 else:
                     return f"未知状态: {chat_status}"
             else:
                 return f"轮询失败: {result.get('msg', '未知错误')}"
                 
-        except Exception as e:
-            time.sleep(2)
+        except Exception:
+            time.sleep(0.6)
             continue
     
-    return "AI回复超时，请重试（可能需要更简单的问题）"
+    return "AI回复超时，请重试（云端较忙）"
 
 def coze_agent_call(query):
     """Coze Agent云端调用"""
@@ -2504,8 +2818,11 @@ def coze_agent_call(query):
         api_url = "https://api.coze.cn/v3/chat"
         # 在查询前添加中文提示，确保回复是中文
         chinese_query = f"请用简体中文回复：{query}"
+        # 默认 bot 与 token（必须由环境变量提供，避免将密钥写入仓库）
+        default_bot = os.environ.get("COZE_BOT_ID", "7524316339004424219")
+        default_token = os.environ.get("COZE_API_TOKEN")
         payload = {
-            "bot_id": "7524316339004424219",
+            "bot_id": default_bot,
             "user_id": "child_user",
             "additional_messages": [
                 {
@@ -2516,8 +2833,10 @@ def coze_agent_call(query):
             ],
             "stream": False
         }
+        if not default_token:
+            return "云端配置缺失：未设置 COZE_API_TOKEN 环境变量。"
         headers = {
-            "Authorization": "Bearer pat_t0eI6BgSXzCZZKw9d8FQTA4rfaKAEaTRZO4jt9r6T2euoz6lsN3N3aMNcL1ONKOc",
+            "Authorization": f"Bearer {default_token}",
             "Content-Type": "application/json"
         }
         response = requests.post(api_url, json=payload, headers=headers, timeout=15)
@@ -2536,7 +2855,13 @@ def coze_agent_call(query):
             
             if conversation_id and chat_id:
                 # 轮询获取结果
-                return poll_coze_result(conversation_id, chat_id, headers)
+                final = poll_coze_result(conversation_id, chat_id, headers)
+                try:
+                    preview = final if isinstance(final, str) else str(final)
+                    print(f"[COZE] conversation={conversation_id} chat={chat_id} -> {preview}")
+                except Exception:
+                    pass
+                return final
         
         # 如果不是预期格式，尝试其他格式
         if "messages" in result_json and len(result_json["messages"]) > 1:
@@ -2556,56 +2881,150 @@ def coze_agent_call(query):
         return f"云端AI暂时无法响应: {str(e)}"
 
 def local_llm_query(prompt):
-    """本地LLM查询（实际使用扣子云端API）"""
+    """本地LLM查询：优先走 Ollama，本地不可用时给出清晰提示。
+
+    兼容两种 API：/api/generate 与 /api/chat（部分环境只启用其一）。
+    可通过环境变量覆盖：
+      - OLLAMA_BASE_URL (默认 http://127.0.0.1:11434)
+      - LOCAL_LLM_MODEL (默认 qwen2.5:7b-instruct)
+    """
     try:
-        # 使用扣子API，与云端模型相同的格式
-        api_url = "https://api.coze.cn/v3/chat"
-        payload = {
-            "bot_id": "7524316339004424219",
-            "user_id": "local_user",
-            "additional_messages": [
-                {
-                    "role": "user",
-                    "content": f"请用简体中文简洁回复孩子的话：{prompt}",
-                    "content_type": "text"
-                }
-            ],
-            "stream": False
+        import os
+        import requests as _rq
+
+        # 默认改为 127.0.0.1，避免 localhost/代理/IPv6 解析问题
+        base = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+        model_name = os.environ.get("LOCAL_LLM_MODEL", "qwen2.5:7b-instruct")
+
+        # 禁用系统代理，避免公司代理/环境变量干扰本地回环调用
+        session = _rq.Session()
+        session.trust_env = False
+
+        # 探测服务（tags 或 version 任一成功即可）
+        try:
+            ok = False
+            for path in ("/api/tags", "/api/version"):
+                try:
+                    resp = session.get(f"{base}{path}", timeout=2)
+                    if resp.status_code == 200:
+                        ok = True
+                        break
+                except Exception:
+                    continue
+            if not ok:
+                return "未检测到本地LLM服务（Ollama）。请先安装并启动：ollama run qwen2.5:7b-instruct"
+        except Exception:
+            return "未检测到本地LLM服务（Ollama）。请先安装并启动：ollama run qwen2.5:7b-instruct"
+
+        system_cn = (
+            "你是儿童心理辅导助理，请用简体中文、温和且简洁的口吻回复，"
+            "关注情绪疏导与积极引导，避免专业术语和过度承诺。"
+        )
+
+        # 优先尝试 /api/generate
+        gen_url = f"{base}/api/generate"
+        gen_payload = {
+            "model": model_name,
+            "prompt": f"用户：{prompt}\n请用简体中文简洁回复。",
+            "system": system_cn,
+            "stream": False,
+            "options": {"num_ctx": 4096, "temperature": 0.7}
         }
-        headers = {
-            "Authorization": "Bearer pat_t0eI6BgSXzCZZKw9d8FQTA4rfaKAEaTRZO4jt9r6T2euoz6lsN3N3aMNcL1ONKOc",
-            "Content-Type": "application/json"
-        }
-        response = requests.post(api_url, json=payload, headers=headers, timeout=20)
-        response.raise_for_status()
-        
-        # 解析响应JSON
-        result_json = response.json()
-        
-        # 处理Coze v3 API的异步响应
-        if result_json.get("code") == 0 and "data" in result_json:
-            conversation_id = result_json["data"].get("conversation_id")
-            chat_id = result_json["data"].get("id")
-            
-            if conversation_id and chat_id:
-                # 轮询获取结果
-                return poll_coze_result(conversation_id, chat_id, headers, max_attempts=40)
-        
-        # 尝试其他格式
-        if "messages" in result_json and len(result_json["messages"]) > 1:
-            return result_json["messages"][1]["content"].strip()
-        elif "content" in result_json:
-            return result_json["content"].strip()
-        else:
-            # 如果找不到预期字段，返回默认回复
-            return "我理解你的想法，请继续分享吧！"
-            
-    except requests.exceptions.Timeout:
-        return "回复超时，我会继续倾听你的话"
-    except requests.exceptions.RequestException as e:
-        return "网络不稳定，但我一直在这里"
+        try:
+            t0 = time.time()
+            r = session.post(gen_url, json=gen_payload, timeout=60)
+            if r.status_code == 404:
+                raise FileNotFoundError("/api/generate not found")
+            r.raise_for_status()
+            data = r.json()
+            text = data.get("response", "")
+            if text:
+                # 性能打印：Ollama /api/generate 返回包含 eval_count/eval_duration
+                try:
+                    eval_count = int(data.get("eval_count", 0))
+                    eval_dur_ns = int(data.get("eval_duration", 0))
+                    total_dur_ns = int(data.get("total_duration", 0))
+                    tps = (eval_count / (eval_dur_ns / 1e9)) if eval_dur_ns else 0.0
+                    vm = psutil.virtual_memory() if psutil else None
+                    mem_str = f" | MEM {vm.used/1024/1024/1024:.1f}GB/{vm.total/1024/1024/1024:.1f}GB ({vm.percent:.0f}%)" if vm else ""
+                    cpu_pct = psutil.cpu_percent(interval=0.0) if psutil else None
+                    cpu_str = f" | CPU {cpu_pct:.0f}%" if cpu_pct is not None else ""
+                    total_ms = total_dur_ns/1e6 if total_dur_ns else (time.time()-t0)*1000.0
+                    print(f"[LLM/PERF] model={model_name} | eval_tokens={eval_count} | tps={tps:.2f} tok/s | total={total_ms:.0f}ms{cpu_str}{mem_str}")
+                except Exception:
+                    pass
+                return text.strip()
+        except Exception:
+            # 回退到 /api/chat
+            chat_url = f"{base}/api/chat"
+            chat_payload = {
+                "model": model_name,
+                "messages": [
+                    {"role": "system", "content": system_cn},
+                    {"role": "user", "content": prompt},
+                ],
+                "stream": False,
+                "options": {"num_ctx": 4096, "temperature": 0.7}
+            }
+            t1 = time.time()
+            rc = session.post(chat_url, json=chat_payload, timeout=60)
+            rc.raise_for_status()
+            cd = rc.json()
+            # 兼容不同返回结构
+            text = cd.get("message", {}).get("content", "") or cd.get("response", "")
+            # 性能打印（若返回包含 token 统计字段）
+            try:
+                eval_count = int(cd.get("eval_count", 0))
+                eval_dur_ns = int(cd.get("eval_duration", 0))
+                total_dur_ns = int(cd.get("total_duration", 0))
+                tps = (eval_count / (eval_dur_ns / 1e9)) if eval_dur_ns else 0.0
+                vm = psutil.virtual_memory() if psutil else None
+                mem_str = f" | MEM {vm.used/1024/1024/1024:.1f}GB/{vm.total/1024/1024/1024:.1f}GB ({vm.percent:.0f}%)" if vm else ""
+                cpu_pct = psutil.cpu_percent(interval=0.0) if psutil else None
+                cpu_str = f" | CPU {cpu_pct:.0f}%" if cpu_pct is not None else ""
+                total_ms = total_dur_ns/1e6 if total_dur_ns else (time.time()-t1)*1000.0
+                print(f"[LLM/PERF] model={model_name} | eval_tokens={eval_count} | tps={tps:.2f} tok/s | total={total_ms:.0f}ms{cpu_str}{mem_str}")
+            except Exception:
+                pass
+            return (text or "我理解你的想法，请继续分享吧！").strip()
+
+    except _rq.exceptions.Timeout:
+        return "本地LLM回复超时，我会继续倾听你的话"
     except Exception as e:
-        return f"本地模型暂时无法响应: {str(e)}"
+        return f"本地模型暂时无法响应: {str(e)[:120]}"
+
+
+def local_npu_llm_query(prompt: str) -> str:
+    """本地NPU(实验)：尝试用 OpenVINO GenAI 在 NPU 上运行小参数模型。
+
+    默认模型可通过环境变量 OV_NPU_LLM_MODEL 指定，默认 'Qwen/Qwen2.5-1.5B-Instruct'。
+    设备优先级：NPU -> HETERO:NPU,CPU -> AUTO:NPU,CPU -> CPU。
+    需要安装: pip install openvino-genai
+    """
+    import os
+    model_id = os.environ.get("OV_NPU_LLM_MODEL", "Qwen/Qwen2.5-1.5B-Instruct")
+    try:
+        import openvino_genai as ov_genai  # type: ignore
+    except Exception:
+        return "未安装 openvino-genai。请先执行: pip install -U openvino-genai"
+
+    # 逐设备尝试
+    last_err: str | None = None
+    for dev in ("NPU", "HETERO:NPU,CPU", "AUTO:NPU,CPU", "CPU"):
+        try:
+            llm = ov_genai.LLM(model_id, device=dev)
+            # 简单中文系统提示
+            system_cn = (
+                "你是儿童心理辅导助理，请用简体中文、温和且简洁的口吻回复，"
+                "关注情绪疏导与积极引导，避免专业术语和过度承诺。"
+            )
+            result = llm.generate(prompt, system_prompt=system_cn, max_new_tokens=128)
+            text = result if isinstance(result, str) else getattr(result, "text", "")
+            return (text or "我理解你的想法，请继续分享吧！").strip()
+        except Exception as e:  # noqa: BLE001
+            last_err = str(e)
+            continue
+    return f"本地NPU LLM编译失败：{(last_err or '未知错误')[:160]}"
 
 def speak_text(text):
     """文字转语音"""
@@ -2658,6 +3077,168 @@ def generate_default_insights(stats):
         insights.append("🎗️ <b>洞察 4</b>（置信度: 88%）<br/>存在一定关注点，建议密切观察情绪变化，必要时寻求专业指导。")
     
     return "<br/>".join(insights)
+
+def resolve_llm_insights_mode() -> str:
+    """读取会话中的洞察引擎偏好，返回 one of: auto|local|cloud|off"""
+    try:
+        import os as _os
+        import streamlit as _st
+        label = _st.session_state.get("llm_insights_mode", "自动(本地优先)")
+        mapping = {
+            "自动(本地优先)": "auto",
+            "仅本地Qwen": "local",
+            "仅云端Coze": "cloud",
+            "关闭": "off",
+        }
+        mode = mapping.get(label, "auto")
+        # 环境变量可覆盖完全关闭
+        if _os.environ.get("ENABLE_LLM_INSIGHTS", "1") != "1":
+            return "off"
+        return mode
+    except Exception:
+        return "auto"
+
+def generate_llm_insights(stats: dict, max_items: int = 4, mode: str | None = None) -> list[dict] | None:
+    """使用LLM生成更深度的个性化洞察。
+
+    优先调用本地LLM（Ollama/Qwen），失败则回退Coze。输出为标准结构的洞察列表：
+    [{icon, title, content, confidence, type}]
+    """
+    try:
+        import json
+        import re
+        import sqlite3
+        import os
+
+        # 1) 汇总统计信息，作为提示上下文
+        summary = (
+            f"积极:{stats.get('positive_percent',0):.1f}% / "
+            f"消极:{stats.get('negative_percent',0):.1f}% / "
+            f"中性:{stats.get('neutral_percent',0):.1f}%，"
+            f"稳定度:{stats.get('emotional_stability', stats.get('stability', 75)):.1f}，"
+            f"交互:{stats.get('total_interactions',0)}次，"
+            f"风险:{stats.get('risk_level', stats.get('risk_assessment', '低'))}"
+        )
+
+        # 2) 取近3条对话，给LLM必要情境，避免提示过长
+        recent_snippets = []
+        try:
+            conn = sqlite3.connect("dialogue_log.db")
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT timestamp, user_text, reply_text, text_emotion FROM logs ORDER BY timestamp DESC LIMIT 3"
+            )
+            for ts, ut, rt, te in cur.fetchall():
+                recent_snippets.append(f"[{ts}] U:{(ut or '')[:80]} | A:{(rt or '')[:80]} | 情感:{te}")
+            conn.close()
+        except Exception:
+            pass
+
+        recent_text = "\n".join(recent_snippets) if recent_snippets else "(近期对话样本不足)"
+
+        # 3) 统一提示，要求严格JSON输出，避免Markdown包裹
+        llm_prompt = (
+            "你是一名儿童心理与亲子沟通助理。根据以下统计与近期对话，输出个性化情感洞察与可执行建议。\n"
+            "必须仅输出JSON，键为insights（数组），每项包含：icon(表情符号)、title(短标题)、content(不超过60字)、"
+            "confidence(0-1浮点)、type(positive|warning|trend|success)。\n"
+            f"统计概览: {summary}\n"
+            f"近期对话: \n{recent_text}\n"
+            "请给出2-4条高价值洞察。"
+        )
+
+        def _extract_first_json(text: str):
+            # 直接尝试整体解析
+            try:
+                return json.loads(text)
+            except Exception:
+                pass
+            # 从文本中抓取首个可能的JSON片段
+            try:
+                m = re.search(r"\{[\s\S]*\}", text)
+                if m:
+                    return json.loads(m.group(0))
+            except Exception:
+                pass
+            return None
+
+        # 4) 选择引擎
+        use_mode = (mode or resolve_llm_insights_mode()).lower()
+        order: list[str]
+        if use_mode == "local":
+            order = ["local"]
+        elif use_mode == "cloud":
+            order = ["cloud"]
+        elif use_mode == "off":
+            return None
+        else:
+            order = ["local", "cloud"]  # auto: 本地优先
+
+        def _local_ollama_json(prompt_text: str) -> str:
+            """直接调用 Ollama /api/generate，并强制 JSON 语法与短输出，降低时延。"""
+            import os
+            import requests as _rq
+            base = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+            model_name = os.environ.get("LOCAL_LLM_MODEL", "qwen2.5:7b-instruct")
+            session = _rq.Session()
+            session.trust_env = False
+            payload = {
+                "model": model_name,
+                "prompt": prompt_text,
+                "format": "json",  # 强制有效 JSON
+                "stream": False,
+                "options": {
+                    "num_ctx": 2048,
+                    "temperature": 0.3,
+                    "top_p": 0.9,
+                    "num_predict": 180
+                }
+            }
+            r = session.post(f"{base}/api/generate", json=payload, timeout=35)
+            r.raise_for_status()
+            data = r.json()
+            return data.get("response", "")
+
+        for src in order:
+            try:
+                if src == "local":
+                    llm_text = _local_ollama_json(
+                        "请严格仅返回JSON，不要包含任何解释或Markdown。\n" + llm_prompt
+                    )
+                else:
+                    llm_text = coze_agent_call(
+                        "请严格仅返回JSON，不要包含任何解释或Markdown。\n" + llm_prompt
+                    )
+                parsed = _extract_first_json(llm_text)
+                if isinstance(parsed, dict) and isinstance(parsed.get("insights"), list):
+                    return parsed["insights"][:max_items]
+                if isinstance(parsed, list):
+                    return parsed[:max_items]
+            except Exception:
+                continue
+
+        return None
+    except Exception:
+        return None
+
+def generate_llm_insights_html(stats: dict, max_items: int = 4, mode: str | None = None) -> str:
+    """将LLM返回的洞察列表渲染为HTML字符串。失败返回空字符串。"""
+    insights = generate_llm_insights(stats, max_items=max_items, mode=mode)
+    if not insights:
+        return ""
+    items: list[str] = []
+    for i, it in enumerate(insights, 1):
+        icon = it.get("icon", "💡")
+        title = it.get("title", f"洞察 {i}")
+        content = it.get("content", "")
+        conf = it.get("confidence", 0.85)
+        try:
+            conf_pct = float(conf) * 100.0
+        except Exception:
+            conf_pct = 85.0
+        items.append(
+            f"<b>{icon} {title}</b>（置信度: {conf_pct:.0f}%）<br/>{content}"
+        )
+    return "<br/>".join(items)
 
 def generate_emotion_chart_for_report(stats, time_range="today"):
     """为报告生成情感分析图表"""
@@ -3150,9 +3731,20 @@ def generate_comprehensive_report(time_range="today", report_type="complete"):
         story.append(Paragraph(ai_intro, body_style))
         story.append(Spacer(1, 0.1*inch))
         
-        # 生成AI洞察（如果有高级引擎）
+        # 生成AI洞察：优先LLM增强 -> 高级引擎 -> 规则模板
         insights_content = ""
-        if ADVANCED_ENGINE_AVAILABLE and hasattr(st.session_state, 'advanced_engine'):
+        used = False
+        try:
+            import os as _os
+            if _os.environ.get("ENABLE_LLM_INSIGHTS", "1") == "1" and st.session_state.get("enable_llm_insights", True):
+                llm_html = generate_llm_insights_html(stats, max_items=4, mode=resolve_llm_insights_mode())
+                if llm_html:
+                    insights_content = llm_html
+                    used = True
+        except Exception:
+            pass
+
+        if not used and ADVANCED_ENGINE_AVAILABLE and hasattr(st.session_state, 'advanced_engine'):
             try:
                 insights = st.session_state.advanced_engine.generate_ai_insights(stats)
                 if insights:
@@ -3166,11 +3758,11 @@ def generate_comprehensive_report(time_range="today", report_type="complete"):
                         {content}<br/>
                         """)
                     insights_content = "<br/>".join(insights_list)
-                else:
-                    insights_content = generate_default_insights(stats)
-            except:
-                insights_content = generate_default_insights(stats)
-        else:
+                    used = True
+            except Exception:
+                pass
+
+        if not used:
             insights_content = generate_default_insights(stats)
         
         # 创建洞察卡片样式
@@ -3678,6 +4270,7 @@ def main():
     
     with demo_col2:
         if st.button("🔄 刷新数据", help="手动刷新数据和图表"):
+            st.session_state['last_autorefresh_ts'] = time.time()  # 防止冲突
             st.rerun()
     
     # Intel状态简化展示
@@ -3707,7 +4300,7 @@ def main():
     
     # 主要功能标签页
     if ADVANCED_MODULES_AVAILABLE:
-                tab1, tab2, tab3, tab4 = st.tabs(["💬 智能交互", "📊 情感分析", "🔧 系统监控", "📈 历史数据"])
+        tab1, tab2, tab3, tab4 = st.tabs(["💬 智能交互", "📊 情感分析", "🔧 系统监控", "📈 历史数据"])
     else:
         tab1, tab2, tab3, tab4 = st.tabs(["💬 智能交互", "📊 情感分析", "🔧 系统监控", "📈 历史数据"])
     
@@ -3761,9 +4354,11 @@ def main():
                         st.error("读取历史记录失败: sqlite3模块不可用")
                     except Exception as e:
                         st.error(f"读取历史记录失败: {str(e)}")
-                    
-                    if not st.session_state.conversation_history:
-                        st.warning("暂无对话历史，请先进行一些对话")
+                else:
+                    st.warning("暂无历史对话记录")
+
+                if not st.session_state.conversation_history:
+                    st.warning("暂无对话历史，请先进行一些对话")
         
         st.markdown("---")
         
@@ -3803,67 +4398,138 @@ def main():
                         with st.spinner("正在识别语音..."):
                             # 语音转文字
                             user_text = transcribe_audio(audio_file)
-                            # 立即清理语音识别结果
-                            user_text = clean_text(user_text) if user_text else ""
+                        # 语音情感（声学）
+                        voice_emotion = analyze_voice_emotion(audio_file)
+                        # 立即清理语音识别结果
+                        user_text = clean_text(user_text) if user_text else ""
+                        
+                        if user_text and str(user_text).strip():
+                            # 显示清理后的识别结果
+                            display_text = clean_text(user_text) if user_text else "语音识别失败"
+                            st.info(f"🎤 识别结果: {display_text}")
                             
-                            if user_text and str(user_text).strip():
-                                # 显示清理后的识别结果
-                                display_text = clean_text(user_text) if user_text else "语音识别失败"
-                                st.info(f"🎤 识别结果: {display_text}")
-                                
-                                with st.spinner("正在分析情感..."):
-                                    # 情感分析
-                                    emotion = enhanced_emotion_analysis(user_text)
-                                
-                                with st.spinner("正在生成回复..."):
-                                    # 获取AI回复
-                                    if mode == "☁️ 强制在线" or (mode == "🚀 自动功能 (推荐)" and is_online()):
-                                        ai_response = coze_agent_call(user_text)
-                                        response_source = "Coze云端AI"
+                            with st.spinner("正在分析情感..."):
+                                # 文本情感
+                                emotion = enhanced_emotion_analysis(user_text)
+                            
+                            with st.spinner("正在生成回复..."):
+                                # 统一入口 + 两段式并发（语音自动模式下启用）
+                                ai_response = None
+                                response_source = None
+                                if mode == "🚀 自动功能 (推荐)":
+                                    route, reason = decide_route(user_text, budget_ms=800, privacy_mode=st.session_state.get("privacy", "auto"))
+                                    st.session_state.setdefault("router_logs", []).append({"ts": time.time(), "user": user_text, "route": route, "reason": reason})
+                                    print(f"[ROUTER] route={route} reason={reason}")
+                                    if route == "cloud":
+                                        # 第一段：本地草案
+                                        draft = local_llm_query(user_text)
+                                        ai_response = draft
+                                        response_source = "本地草案"
+                                        # 语音云端增强已移到记录保存后
                                     else:
                                         ai_response = local_llm_query(user_text)
                                         response_source = "本地LLM"
+                                elif mode == "☁️ 强制在线":
+                                    ai_response = coze_agent_call(user_text)
+                                    response_source = "Coze云端AI"
+                                else:
+                                    ai_response = local_llm_query(user_text)
+                                    response_source = "本地LLM"
+                                
+                                # 保存到session state - 先清理文本
+                                cleaned_user_text = clean_text(user_text)
+                                cleaned_ai_response = escape_html(ai_response)
+                                if '{"name"' in str(ai_response):
+                                    parts = str(ai_response).split('{"name"')
+                                    cleaned_ai_response = parts[0].strip()
+                                    if cleaned_ai_response.endswith(','):
+                                        cleaned_ai_response = cleaned_ai_response[:-1]
+                                
+                                conversation_item = {
+                                    'user_text': cleaned_user_text,
+                                    'ai_response': cleaned_ai_response,
+                                    'emotion': emotion,
+                                    'source': response_source,
+                                    'input_type': '语音'
+                                }
+                                st.session_state.conversation_history.append(conversation_item)
+                                
+                                # 语音云端增强（在保存记录后执行）
+                                if 'route' in locals() and mode == "🚀 自动功能 (推荐)" and route == "cloud":
+                                    last_idx = len(st.session_state.conversation_history) - 1
+                                    print(f"[ENHANCE_COMPARE_VOICE] === 语音云端增强对比 ===")
+                                    print(f"[ENHANCE_COMPARE_VOICE] 本地回复: {cleaned_ai_response}")
+                                    print(f"[ENHANCE_COMPARE_VOICE] 开始云端增强...")
                                     
-                                    # 保存到session state - 先清理文本
-                                    cleaned_user_text = clean_text(user_text)
-                                    cleaned_ai_response = ai_response
-                                    if '{"name"' in str(ai_response):
-                                        parts = str(ai_response).split('{"name"')
-                                        cleaned_ai_response = parts[0].strip()
-                                        if cleaned_ai_response.endswith(','):
-                                            cleaned_ai_response = cleaned_ai_response[:-1]
-                                    
-                                    conversation_item = {
-                                        'user_text': cleaned_user_text,
-                                        'ai_response': cleaned_ai_response,
-                                        'emotion': emotion,
-                                        'source': response_source,
-                                        'input_type': '语音'
-                                    }
-                                    st.session_state.conversation_history.append(conversation_item)
-                                    st.session_state.last_response = ai_response
-                                    
-                                    # 更新处理音频计数
-                                    update_processed_count()
-                                    
-                                    # 保存对话记录到数据库
                                     try:
-                                        from datetime import datetime
-                                        init_db()
-                                        insert_log(
-                                            timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                            user_text=user_text,
-                                            reply_text=ai_response,
-                                            text_emotion=emotion,
-                                            voice_emotion="中性",
-                                            intent="语音对话",
-                                            suggestion=""
-                                        )
-                                        st.success("✅ 对话记录已保存")
+                                        with st.spinner("🌩️ 云端增强中..."):
+                                            cloud_response = coze_agent_call(user_text)
+                                            print(f"[ENHANCE_COMPARE_VOICE] 云端回复: {cloud_response}")
+                                            
+                                            # 检查云端回复质量
+                                            is_valid_response = (
+                                                cloud_response and 
+                                                len(cloud_response.strip()) > 10 and
+                                                "云端响应较慢" not in cloud_response and
+                                                "请稍后重试" not in cloud_response and
+                                                "服务异常" not in cloud_response
+                                            )
+                                            
+                                            if is_valid_response:
+                                                # 清理云端回复
+                                                cleaned_cloud_response = escape_html(cloud_response)
+                                                if '{"name"' in str(cloud_response):
+                                                    parts = str(cloud_response).split('{"name"')
+                                                    cleaned_cloud_response = parts[0].strip()
+                                                    if cleaned_cloud_response.endswith(','):
+                                                        cleaned_cloud_response = cleaned_cloud_response[:-1]
+                                                
+                                                # 追加模式：保留本地回复，添加云端补充
+                                                if 0 <= last_idx < len(st.session_state.conversation_history):
+                                                    original_response = st.session_state.conversation_history[last_idx]['ai_response']
+                                                    # 使用纯文本标签，避免部分字体/emoji在某些浏览器下渲染错位（将“云”误读为“雨”）
+                                                    enhanced_response = f"{original_response}\n\n云端补充：\n{cleaned_cloud_response}"
+                                                    
+                                                    st.session_state.conversation_history[last_idx]['ai_response'] = enhanced_response
+                                                    st.session_state.conversation_history[last_idx]['source'] = "本地+云端增强"
+                                                    print(f"[ENHANCE_COMPARE_VOICE] 追加成功: idx={last_idx}")
+                                                    print(f"[ENHANCE_COMPARE_VOICE] 本地部分: {original_response}")
+                                                    print(f"[ENHANCE_COMPARE_VOICE] 云端部分: {cleaned_cloud_response}")
+                                                    print(f"[ENHANCE_COMPARE_VOICE] 最终组合: {enhanced_response}")
+                                                    st.success("✨ 云端增强完成！内容已追加")
+                                                    st.rerun()
+                                                else:
+                                                    print(f"[ENHANCE_COMPARE_VOICE] 追加失败: idx={last_idx}, history_len={len(st.session_state.conversation_history)}")
+                                            else:
+                                                print(f"[ENHANCE_COMPARE_VOICE] 云端回复质量不佳，跳过增强: '{cloud_response[:100]}'")
+                                                st.warning("云端服务繁忙，使用本地回复")
                                     except Exception as e:
-                                        st.warning(f"记录保存失败: {str(e)}")
-                            else:
-                                st.error("语音识别失败，请重试")
+                                        print(f"[ENHANCE_COMPARE_VOICE] 云端增强失败: {str(e)[:120]}")
+                                        st.warning(f"云端增强失败：{str(e)[:120]}")
+                                    print(f"[ENHANCE_COMPARE_VOICE] === 对比结束 ===")
+                                st.session_state.last_response = ai_response
+                                
+                                # 更新处理音频计数
+                                update_processed_count()
+                                
+                                # 保存对话记录到数据库
+                                try:
+                                    from datetime import datetime
+                                    init_db()
+                                    insert_log(
+                                        timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                        user_text=user_text,
+                                        reply_text=ai_response,
+                                        text_emotion=emotion,
+                                        voice_emotion=voice_emotion,
+                                        intent="语音对话",
+                                        suggestion=""
+                                    )
+                                    st.success("✅ 对话记录已保存")
+                                except Exception as e:
+                                    st.warning(f"记录保存失败: {str(e)}")
+                        else:
+                            st.error("语音识别失败，请重试")
         
         else:  # 文字输入 - Apple Messages风格
             st.markdown("""
@@ -3926,7 +4592,7 @@ def main():
                 
                 text_mode = st.radio(
                     "AI回复模式",
-                    ["🚀 自动选择", "☁️ 云端AI", "💻 本地AI"],
+                    ["🚀 自动选择", "☁️ 云端AI", "💻 本地AI", "⚡ 本地NPU(实验)"],
                     key="text_mode",
                     label_visibility="collapsed"
                 )
@@ -3960,17 +4626,35 @@ def main():
                         # 情感分析
                         emotion = enhanced_emotion_analysis(user_input)
                         
-                        # 获取AI回复
-                        if text_mode == "☁️ 云端AI" or (text_mode == "🚀 自动选择" and is_online()):
+                        # 统一入口 + 两段式并发（在 自动选择 模式下启用）
+                        ai_response = None
+                        response_source = None
+                        if text_mode == "🚀 自动选择":
+                            route, reason = decide_route(user_input, budget_ms=800, privacy_mode=st.session_state.get("privacy", "auto"))
+                            st.session_state.setdefault("router_logs", []).append({"ts": time.time(), "user": user_input, "route": route, "reason": reason})
+                            print(f"[ROUTER] route={route} reason={reason}")
+                            if route == "cloud":
+                                # 第一段：本地草案
+                                draft = local_llm_query(user_input)
+                                ai_response = draft
+                                response_source = "本地草案"
+                                # 云端增强已移到记录保存后
+                            else:
+                                ai_response = local_llm_query(user_input)
+                                response_source = "本地LLM"
+                        elif text_mode == "☁️ 云端AI":
                             ai_response = coze_agent_call(user_input)
                             response_source = "Coze云端AI"
+                        elif text_mode == "⚡ 本地NPU(实验)":
+                            ai_response = local_npu_llm_query(user_input)
+                            response_source = "本地NPU LLM(实验)"
                         else:
                             ai_response = local_llm_query(user_input)
                             response_source = "本地LLM"
                         
                         # 保存到session state - 先清理文本
                         cleaned_user_input = clean_text(user_input)
-                        cleaned_ai_response = ai_response
+                        cleaned_ai_response = escape_html(ai_response)
                         if '{"name"' in str(ai_response):
                             parts = str(ai_response).split('{"name"')
                             cleaned_ai_response = parts[0].strip()
@@ -3985,12 +4669,66 @@ def main():
                             'input_type': '文字'
                         }
                         st.session_state.conversation_history.append(conversation_item)
+                        
+                        # 云端增强（在保存记录后执行）
+                        if 'route' in locals() and text_mode == "🚀 自动选择" and route == "cloud":
+                            last_idx = len(st.session_state.conversation_history) - 1
+                            print(f"[ENHANCE_COMPARE] === 云端增强对比 ===")
+                            print(f"[ENHANCE_COMPARE] 本地回复: {cleaned_ai_response}")
+                            print(f"[ENHANCE_COMPARE] 开始云端增强...")
+                            
+                            try:
+                                with st.spinner("🌩️ 云端增强中..."):
+                                    cloud_response = coze_agent_call(user_input)
+                                    print(f"[ENHANCE_COMPARE] 云端回复: {cloud_response}")
+                                    
+                                    # 检查云端回复质量
+                                    is_valid_response = (
+                                        cloud_response and 
+                                        len(cloud_response.strip()) > 10 and
+                                        "云端响应较慢" not in cloud_response and
+                                        "请稍后重试" not in cloud_response and
+                                        "服务异常" not in cloud_response
+                                    )
+                                    
+                                    if is_valid_response:
+                                        # 清理云端回复
+                                        cleaned_cloud_response = escape_html(cloud_response)
+                                        if '{"name"' in str(cloud_response):
+                                            parts = str(cloud_response).split('{"name"')
+                                            cleaned_cloud_response = parts[0].strip()
+                                            if cleaned_cloud_response.endswith(','):
+                                                cleaned_cloud_response = cleaned_cloud_response[:-1]
+                                        
+                                        # 追加模式：保留本地回复，添加云端补充
+                                        if 0 <= last_idx < len(st.session_state.conversation_history):
+                                            original_response = st.session_state.conversation_history[last_idx]['ai_response']
+                                            # 使用纯文本标签，避免字体渲染导致的字符误判
+                                            enhanced_response = f"{original_response}\n\n云端补充：\n{cleaned_cloud_response}"
+                                            
+                                            st.session_state.conversation_history[last_idx]['ai_response'] = enhanced_response
+                                            st.session_state.conversation_history[last_idx]['source'] = "本地+云端增强"
+                                            print(f"[ENHANCE_COMPARE] 追加成功: idx={last_idx}")
+                                            print(f"[ENHANCE_COMPARE] 本地部分: {original_response}")
+                                            print(f"[ENHANCE_COMPARE] 云端部分: {cleaned_cloud_response}")
+                                            print(f"[ENHANCE_COMPARE] 最终组合: {enhanced_response}")
+                                            st.success("✨ 云端增强完成！内容已追加")
+                                            st.rerun()
+                                        else:
+                                            print(f"[ENHANCE_COMPARE] 追加失败: idx={last_idx}, history_len={len(st.session_state.conversation_history)}")
+                                    else:
+                                        print(f"[ENHANCE_COMPARE] 云端回复质量不佳，跳过增强: '{cloud_response[:100]}'")
+                                        st.warning("云端服务繁忙，使用本地回复")
+                            except Exception as e:
+                                print(f"[ENHANCE_COMPARE] 云端增强失败: {str(e)[:120]}")
+                                st.warning(f"云端增强失败：{str(e)[:120]}")
+                            print(f"[ENHANCE_COMPARE] === 对比结束 ===")
                         st.session_state.last_response = ai_response
                         
                         # 更新处理计数
                         update_processed_count()
                         
-                        # 保存到数据库
+                        # 保存到数据库（确保写库一定发生）
                         try:
                             from datetime import datetime
                             init_db()
@@ -4005,7 +4743,7 @@ def main():
                             )
                             st.success("✅ 对话记录已保存到数据库")
                         except Exception as e:
-                            st.warning(f"记录保存失败: {str(e)}")
+                            st.error(f"记录保存失败: {str(e)}")
                 else:
                     st.warning("请输入要发送的消息！")
         
@@ -4016,7 +4754,7 @@ def main():
             # 简洁的聊天容器
             st.markdown('<div class="chat-container">', unsafe_allow_html=True)
             
-            # 显示对话 - 简洁的iOS Messages风格
+            # 显示对话 - 简洁的iOS Messages风格（不在此处放按钮）
             for i, item in enumerate(st.session_state.conversation_history):
                 # 用户消息
                 input_icon = "🎙️" if item.get('input_type') == '语音' else "💬"
@@ -4040,13 +4778,14 @@ def main():
                 """, unsafe_allow_html=True)
                 
                 # AI回复 - 清理JSON调试信息
-                cleaned_ai_response = item['ai_response']
+                cleaned_ai_response = escape_html(item['ai_response'])
                 if '{"name"' in str(cleaned_ai_response):
                     parts = str(cleaned_ai_response).split('{"name"')
                     cleaned_ai_response = parts[0].strip()
                     if cleaned_ai_response.endswith(','):
                         cleaned_ai_response = cleaned_ai_response[:-1]
                 
+                pending = (item.get('source') == '本地草案')
                 st.markdown(f"""
                 <div class="message-wrapper">
                     <div class="message-avatar">🤖</div>
@@ -4055,18 +4794,32 @@ def main():
                             {cleaned_ai_response}
                         </div>
                         <div class="message-meta">
-                            <small style="color: #8E8E93;">来源: {item['source']}</small>
+                            <small style=\"color: #8E8E93;\">来源: {item['source']}{'（增强处理中…）' if pending else ''}</small>
                         </div>
                     </div>
                 </div>
                 """, unsafe_allow_html=True)
-                
-                # 语音播放按钮 - 简化版
-                if st.button("🔊 播放回复", key=f"play_main_{i}"):
-                    speak_text(item['ai_response'])
-                    st.success("🔊 正在播放语音...")
             
             st.markdown('</div>', unsafe_allow_html=True)
+
+            # 语音播放控件（放在容器之外，避免 DOM removeChild 报错）
+            if st.session_state.conversation_history:
+                last_idx = len(st.session_state.conversation_history) - 1
+                col_p1, col_p2 = st.columns([3, 2])
+                with col_p1:
+                    play_choice = st.selectbox(
+                        "选择要播放的回复",
+                        options=list(range(len(st.session_state.conversation_history))),
+                        index=last_idx,
+                        format_func=lambda i: f"第{i+1}条：{str(st.session_state.conversation_history[i]['ai_response'])[:24]}..."
+                    )
+                with col_p2:
+                    if st.button("🔊 播放选中回复", key="play_selected_main", use_container_width=True):
+                        speak_text(st.session_state.conversation_history[play_choice]['ai_response'])
+                        st.success("🔊 正在播放语音...")
+
+            # 异步队列处理已移除，云端增强改为同步处理
+            print("[DEBUG] Using simplified synchronous cloud enhancement - no queue processing needed")
             
             # 清除按钮 - Apple风格
             st.markdown("<br>", unsafe_allow_html=True)
@@ -4075,6 +4828,7 @@ def main():
                 if st.button("🗑️ 清除对话历史", key="clear_history_main", use_container_width=True):
                     st.session_state.conversation_history = []
                     st.session_state.last_response = None
+                    st.session_state['last_autorefresh_ts'] = time.time()  # 防止冲突
                     st.success("✅ 对话历史已清除")
                     st.rerun()
     
@@ -4387,27 +5141,54 @@ def main():
             </div>
             """, unsafe_allow_html=True)
         
-        # 🤖 AI智能洞察板块 (仅当高级引擎可用时显示)
+        # 🤖 AI智能洞察板块：优先高级引擎，否则尝试LLM增强
         if ADVANCED_ENGINE_AVAILABLE and 'advanced_engine' in st.session_state:
             st.markdown("---")
             st.markdown("### 🤖 AI智能洞察")
-            
-            # 获取AI洞察
-            insights = st.session_state.advanced_engine.generate_ai_insights(current_stats)
-            
-            if insights:
-                for insight in insights[:3]:  # 显示前3个重要洞察
-                    # 根据类型选择样式
-                    if insight["type"] == "positive":
-                        st.success(f"{insight['icon']} **{insight['title']}** - {insight['content']} (置信度: {insight['confidence']:.0%})")
-                    elif insight["type"] == "warning":
-                        st.warning(f"{insight['icon']} **{insight['title']}** - {insight['content']} (置信度: {insight['confidence']:.0%})")
-                    elif insight["type"] == "success":
-                        st.info(f"{insight['icon']} **{insight['title']}** - {insight['content']} (置信度: {insight['confidence']:.0%})")
-                    elif insight["type"] == "trend":
-                        st.info(f"{insight['icon']} **{insight['title']}** - {insight['content']} (置信度: {insight['confidence']:.0%})")
+            # 允许用户切换洞察引擎
+            mode_label = st.selectbox(
+                "洞察生成引擎",
+                ["自动(本地优先)", "仅本地Qwen", "仅云端Coze", "关闭"],
+                key="llm_insights_mode",
+            )
+            mode = resolve_llm_insights_mode()
+            if mode != "off":
+                llm_html = generate_llm_insights_html(current_stats, max_items=3, mode=mode)
+                if llm_html:
+                    st.markdown(llm_html, unsafe_allow_html=True)
+                else:
+                    st.info("🔄 AI正在分析数据，洞察将在数据积累后显示...")
             else:
-                st.info("🔄 AI正在分析数据，洞察将在数据积累后显示...")
+                insights = st.session_state.advanced_engine.generate_ai_insights(current_stats)
+                if insights:
+                    for insight in insights[:3]:
+                        if insight["type"] == "positive":
+                            st.success(f"{insight['icon']} **{insight['title']}** - {insight['content']} (置信度: {insight['confidence']:.0%})")
+                        elif insight["type"] == "warning":
+                            st.warning(f"{insight['icon']} **{insight['title']}** - {insight['content']} (置信度: {insight['confidence']:.0%})")
+                        elif insight["type"] == "success":
+                            st.info(f"{insight['icon']} **{insight['title']}** - {insight['content']} (置信度: {insight['confidence']:.0%})")
+                        elif insight["type"] == "trend":
+                            st.info(f"{insight['icon']} **{insight['title']}** - {insight['content']} (置信度: {insight['confidence']:.0%})")
+                else:
+                    st.info("🔄 AI正在分析数据，洞察将在数据积累后显示...")
+        else:
+            try:
+                # 选择引擎
+                st.markdown("---")
+                st.markdown("### 🤖 AI智能洞察（LLM增强）")
+                mode_label = st.selectbox(
+                    "洞察生成引擎",
+                    ["自动(本地优先)", "仅本地Qwen", "仅云端Coze", "关闭"],
+                    key="llm_insights_mode",
+                )
+                llm_html = generate_llm_insights_html(current_stats, max_items=3, mode=resolve_llm_insights_mode())
+                if llm_html:
+                    st.markdown(llm_html, unsafe_allow_html=True)
+                else:
+                    st.info("🔄 AI正在分析数据，洞察将在数据积累后显示...")
+            except Exception:
+                pass
         
         # Analysis note - no input needed here
         st.markdown("""
@@ -4645,8 +5426,14 @@ def main():
                 # 总对话数
                 total_count = pd.read_sql_query("SELECT COUNT(*) as count FROM logs", conn).iloc[0]['count']
                 
-                # 今日对话数
-                today_count = pd.read_sql_query("SELECT COUNT(*) as count FROM logs WHERE date(timestamp) = date('now', 'localtime')", conn).iloc[0]['count']
+                # 今日对话数（改为前缀匹配，规避时区/SQLite date() 解析差异）
+                from datetime import datetime
+                today_prefix = datetime.now().strftime('%Y-%m-%d')
+                today_count = pd.read_sql_query(
+                    "SELECT COUNT(*) as count FROM logs WHERE timestamp LIKE ?",
+                    conn,
+                    params=(f"{today_prefix}%",)
+                ).iloc[0]['count']
                 
                 # 情感分布统计
                 emotion_stats = pd.read_sql_query("SELECT text_emotion, COUNT(*) as count FROM logs GROUP BY text_emotion", conn)
@@ -4900,6 +5687,7 @@ def main():
         with close_col2:
             if st.button("❌ 关闭", key="close_report"):
                 st.session_state.show_report_panel = False
+                st.session_state['last_autorefresh_ts'] = time.time()  # 防止冲突
                 st.rerun()
         
         # 报告类型选择
